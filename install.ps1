@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string[]]$Skill,
     [switch]$All,
     [string]$Destination = (Join-Path -Path $env:USERPROFILE -ChildPath '.codex\skills'),
@@ -7,10 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$KnownSkills = @(
-    'jianzhuxuezhang-image'
-)
-
+$KnownSkills = @('jianzhuxuezhang-image')
 if (-not $All -and (-not $Skill -or $Skill.Count -eq 0)) {
     throw 'Specify -All, or one or more skill names with -Skill.'
 }
@@ -53,48 +50,46 @@ function Test-SnapshotEqual {
     return $true
 }
 
-if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
-    if ($WhatIf) {
-        Write-Host "Would create destination: $Destination"
-    } else {
-        New-Item -Path $Destination -ItemType Directory -Force | Out-Null
-    }
+
+$Destination = [IO.Path]::GetFullPath($Destination)
+if ((Test-Path -LiteralPath $Destination) -and !(Test-Path -LiteralPath $Destination -PathType Container)) {throw 'Destination must be a directory'}
+if ($requested -contains 'wps-local-sync' -or $requested -contains 'wps-report-workflow'){
+    Write-Warning '使用 PowerShell 7。先核 WPS_LOCAL_AI_HOME，缺后端时见解压包 skills/wps-report-workflow/references/wps-runtime.md。'
 }
-
-$results = foreach ($name in $requested) {
-    $source = Join-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath 'skills') -ChildPath $name
-    $target = Join-Path -Path $Destination -ChildPath $name
-
-    if (-not (Test-Path -LiteralPath (Join-Path $source 'SKILL.md') -PathType Leaf)) {
-        throw "Source skill is invalid: $source"
-    }
-
-    if (Test-Path -LiteralPath $target) {
-        if (-not (Test-Path -LiteralPath (Join-Path $target 'SKILL.md') -PathType Leaf)) {
-            throw "Target exists but is not a complete skill; resolve it manually: $target"
+$plan = @(foreach ($name in ($requested | Sort-Object -Unique)) {
+    $src=Join-Path (Join-Path $PSScriptRoot 'skills') $name
+    $dest=Join-Path $Destination $name
+    $action='would-install'
+    $extras=@()
+    if (!(Test-Path -LiteralPath (Join-Path $src 'SKILL.md') -PathType Leaf)){
+        $action='source-invalid'
+    } elseif (Test-Path -LiteralPath $dest){
+        $action='conflict'
+        if ((Test-Path -LiteralPath $dest -PathType Container) -and !((Get-Item -LiteralPath $dest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            $ref=@(Get-SkillSnapshot $src)
+            $existing=@(Get-SkillSnapshot $dest)
+            if (Test-SnapshotEqual $ref $existing){$action='already-current'}
+            else {
+                $known=@{}
+                foreach($obj in $ref){$known[$obj.RelativePath]=$true}
+                $extras=@($existing | Where-Object {!$known.ContainsKey($_.RelativePath)})
+            }
         }
-
-        $same = Test-SnapshotEqual `
-            -SourceSnapshot (Get-SkillSnapshot -Path $source) `
-            -TargetSnapshot (Get-SkillSnapshot -Path $target)
-        if ($same) {
-            [pscustomobject]@{ Skill = $name; Action = 'already-current'; Target = $target }
-            continue
-        }
-
-        throw "Target skill differs; this installer never overwrites: $target"
     }
-
-    if ($WhatIf) {
-        [pscustomobject]@{ Skill = $name; Action = 'would-install'; Target = $target }
-        continue
-    }
-
-    Copy-Item -LiteralPath $source -Destination $target -Recurse
-    if (-not (Test-Path -LiteralPath (Join-Path $target 'SKILL.md') -PathType Leaf)) {
-        throw "Installation verification failed for: $target"
-    }
-    [pscustomobject]@{ Skill = $name; Action = 'installed'; Target = $target }
+    [pscustomobject]@{Skill=$name;Action=$action;Target=$dest;ExtraFiles=$extras.Count;Source=$src}
+})
+$plan | Select-Object Skill,Action,Target,ExtraFiles
+if (@($plan | Where-Object {$_.Action -in 'conflict','source-invalid'}).Count) {
+    throw 'Preflight conflict. No skills were installed. Preserve local files and select a clean destination.'
 }
-
-$results | Format-Table -AutoSize
+if ($WhatIf) {return}
+if (!(Test-Path -LiteralPath $Destination)){New-Item -Path $Destination -ItemType Directory -ErrorAction Stop | Out-Null}
+foreach ($item in $plan){
+    if ($item.Action -eq 'already-current'){continue}
+    if (Test-Path -LiteralPath $item.Target){throw 'Target changed during installation.'}
+    $staging=Join-Path $Destination ('.stage-'+[guid]::NewGuid().ToString('N'))
+    Copy-Item -LiteralPath $item.Source -Destination $staging -Recurse -Force
+    if (!(Test-SnapshotEqual @(Get-SkillSnapshot $item.Source) @(Get-SkillSnapshot $staging))){throw "Copy mismatch in $staging"}
+    [IO.Directory]::Move($staging,$item.Target)
+    [pscustomobject]@{Skill=$item.Skill;Action='installed';Target=$item.Target;ExtraFiles=0}
+}

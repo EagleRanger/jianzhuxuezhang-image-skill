@@ -1,3 +1,13 @@
+import {requirePage} from './require-page.mjs';
+const target='https://www.jianzhuxuezhang.com/ai/banana_modifier/operate';
+async function checkTarget(tab){requirePage(await tab.url(),target);}
+async function referenceIds(tab){return await composer(tab).evaluate(el=>[...new Set([...el.querySelectorAll('img')].map(e=>e.currentSrc||e.src).filter(s=>/\/upload\//.test(s)&&!/x-tos-process=/.test(s)))]);}
+export async function checkReferences(tab, expected){
+  await checkTarget(tab);
+  if (!Array.isArray(expected) || JSON.stringify(await referenceIds(tab))!==JSON.stringify(expected))
+    throw Error('Reference images changed; prepare again');
+  await checkTarget(tab);
+}
 'use strict';
 // Uses the documented Codex managed-tab Playwright interface; no private API or credentials.
 const DEFAULTS = Object.freeze({model:'GPT-image-2.5',resolution:'2k',ratio:'自动',count:'1'});
@@ -24,6 +34,7 @@ async function expandComposer(tab) {
   await tab.playwright.getByRole('textbox',{name:'输入描述，可使用 @ 提及参考图',exact:true}).filter({visible:true}).waitFor({state:'visible',timeoutMs:10000});
 }
 async function clearInterruptions(tab) {
+  await checkTarget(tab);
   const handled=[];
   // This modal can cover 重新登录, even while that button is present in the DOM.
   const domain=tab.playwright.getByRole('dialog').filter({hasText:'网站域名升级',visible:true});
@@ -151,23 +162,26 @@ async function configure(tab,input={}) {
   return {requested:r,actual,capabilities:cap};
 }
 async function prepare(tab,input) {
-  if(!/^https:\/\/www\.jianzhuxuezhang\.com\/ai\/banana_modifier\/operate(?:[?#]|$)/.test(await tab.url())) throw Error('Open the observed /ai/banana_modifier/operate page before configuring: homepage submission resets settings.');
+  await checkTarget(tab);
   if(!input.prompt?.trim()) throw Error('A prompt is required');
   await expandComposer(tab);
   const record=await configure(tab,input);
   await composer(tab).getByRole('textbox').fill(input.prompt);
   record.prompt=await composer(tab).getByRole('textbox').innerText();
   if(record.prompt!==input.prompt) throw Error('Prompt readback differs');
-  record.sourceImages=await composer(tab).evaluate(el=>[...new Set([...el.querySelectorAll('img')].map(e=>e.currentSrc||e.src).filter(s=>/\/upload\//.test(s)&&!/x-tos-process=/.test(s)))]);
+  record.sourceImages=await referenceIds(tab);
   record.beforeImages=await tab.playwright.locator('img').evaluateAll(es=>es.map(e=>e.currentSrc||e.src));
   record.status='prepared';
   return record;
 }
 async function submitOnce(tab,record) {
   if(record.status!=='prepared') throw Error('Only a prepared request may submit, never retry automatically');
+  await checkTarget(tab);
   const current=await state(tab);
   for(const key of ['model','resolution','ratio','count']) if(normal(current[key])!==normal(record.actual[key])) throw Error('Settings changed after preparation: '+key);
   if(await composer(tab).getByRole('textbox').innerText()!==record.prompt) throw Error('Prompt changed after preparation');
+  await checkReferences(tab, record.sourceImages);
+  if(record.status!=='prepared') throw Error('Already submitted');
   record.status='submission_started';
   record.submittedAt=new Date().toISOString();
   await composer(tab).locator('button[class*="start_btn_"]').click();
@@ -191,6 +205,7 @@ async function resultStatus(tab,record) {
   return {status:'unknown'};
 }
 async function acceptReference(tab,name) {
+  await checkTarget(tab);
   const editor=tab.playwright.getByRole('dialog').filter({hasText:'图片编辑',visible:true});
   const use=tab.playwright.getByText('立即使用',{exact:true}).filter({visible:true});
   // The browser bridge can return a shorter selector deadline than requested.
@@ -209,13 +224,12 @@ async function acceptReference(tab,name) {
   await tab.playwright.locator('[title="'+name.replace(/"/g,'\\"')+'"]').waitFor({state:'visible',timeoutMs:10000});
 }
 async function uploadReference(tab,path,name) {
+  await checkTarget(tab);
   await clearInterruptions(tab);
   await expandComposer(tab);
   const attached=tab.playwright.locator('[title="'+name.replace(/"/g,'\\"')+'"]');
-  if(await attached.count()) {
-    if(await tab.playwright.getByRole('dialog').filter({hasText:'图片编辑',visible:true}).count()) await acceptReference(tab,name);
-    return {name,path,attached:true,resumed:true};
-  }
+  if(await attached.count() || (await referenceIds(tab)).length)
+    throw Error('A prior reference exists. Remove it or resume from its verified checkpoint.');
   await tab.playwright.locator('[class*="upload_btn_"]').filter({visible:true}).click();
   const upload=tab.playwright.getByRole('dialog').getByRole('button',{name:'上传图片',exact:true});
   let chooser;
@@ -228,6 +242,7 @@ async function uploadReference(tab,path,name) {
       if(!await upload.isVisible()) throw Error('Upload dialog changed before a file chooser opened');
     }
   }
+  await checkTarget(tab);
   await chooser.setFiles(path);
   await acceptReference(tab,name);
   return {name,path,attached:true};
@@ -274,15 +289,17 @@ async function finishImageEdit(tab,record,{checkpoint=async()=>{},onProgress=asy
   throw Error('Result still pending; resume finishImageEdit with this record, never resubmit');
 }
 async function runImageEdit(tab,input,{checkpoint=async()=>{},onProgress=async()=>{},timeoutMs=300000}={}) {
+  await checkTarget(tab);
   if(!input.referencePath) throw Error('referencePath is required');
   const name=input.referenceName||input.referencePath.split(/[\\/]/).pop();
   await clearInterruptions(tab);
   await expandComposer(tab);
   await selectModel(tab,input.model||DEFAULTS.model);
   await uploadReference(tab,input.referencePath,name);
+  const selected=await referenceIds(tab);
   const {referencePath,referenceName,...settings}=input;
   const record=await prepare(tab,settings);
-  if(record.sourceImages.length!==1) throw Error('Exactly one reference must be attached');
+  if(record.sourceImages.length!==1 || JSON.stringify(selected)!==JSON.stringify(record.sourceImages)) throw Error('Exactly one reference must be attached');
   await checkpoint(record);
   try { await submitOnce(tab,record); }
   finally { await checkpoint(record); }
