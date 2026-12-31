@@ -59,3 +59,7 @@ await flow.downloadResults(tab, run);         // 新结果完成后再下载
 ## Chrome固定流程适配（2026-10-10）
 
 使用已连接Chrome的受管tab，不固定易变化的浏览器/标签ID。当前工作区已实测：域名升级遮挡先关闭、输入区展开、上传编辑弹窗点立即使用、GPT-image-2.5/2K/自动/单张配置回读、单次提交、结果匹配下载。常规一次调用runImageEdit，不让模型逐按钮确认；仅状态变化或异常回报，超时接续finishImageEdit。点击后核对实际状态，不用鼠标移动模拟充当进展。当前是依赖浏览器运行时的DOM脚本，不是独立CLI/CDP或后台API，后台无前台占用尚未验收。
+
+## 提交前与下载后复核
+
+用 `node scripts/review-run.mjs 任务记录.json 当前回读.json` 离线比对用户要求、页面选项和参考图身份。缺少证据时保留原任务，禁止自动重投。下载 PNG 后用 `node scripts/verify-png.mjs 图像.png` 核验完整解码、尺寸和 SHA-256。需要 Node.js、PATH 中的 Python 3 及 Pillow。
